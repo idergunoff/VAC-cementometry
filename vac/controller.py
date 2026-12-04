@@ -1,4 +1,7 @@
 import datetime
+import pickle
+from copy import copy
+from dataclasses import replace
 
 import pandas as pd
 import numpy as np
@@ -9,11 +12,12 @@ import pyqtgraph as pg
 
 from .resources import template_path
 from vac.domain.state import ApplicationState
-from vac.domain.models import ProcessingParameters, ProcessingResult, SignalIdentity, ManualCorrection, ReportDetails
+from vac.domain.models import Interpretation, ProcessingParameters, ProcessingResult, SignalIdentity, ManualCorrection, ReportDetails
 from vac.calculation import calculate_new, calculate_old, classify, ClassificationError, func1, get_nearest_value, calc_max_int
 from vac.domain.models import QualityIntervals
 from .io import lvm, twf, exports, legacy_options
 from .gui import plotting
+from .gui.archive import blocked
 from .gui.report_destination import (choose_report_path, remember_report_path, report_options_path,
                                      choose_options_path, remember_options_path)
 from .reporting import figures, word
@@ -1106,6 +1110,7 @@ class Controller:
         self.bind_interpretation('new', 'pdf')
         self.state.interpretation.table = interpretation.prepare_cement(self.state.new, 'pdf')
         self.state.interpretation.automatic_table = self.state.interpretation.table.copy(deep=True)
+        self.ui.name_cement.setText('PDF нового прибора')
 
         self.ui.doubleSpinBox_undefine_max.setMaximum(self.state.interpretation.table['depth'].max())
         self.ui.label_int_undefine.setText('Интервалы неопр. цемента:')
@@ -1130,6 +1135,7 @@ class Controller:
         self.bind_interpretation('old', 'pdf')
         self.state.interpretation.table = interpretation.prepare_cement(self.state.old, 'pdf')
         self.state.interpretation.automatic_table = self.state.interpretation.table.copy(deep=True)
+        self.ui.name_cement.setText('PDF старого прибора')
 
         self.ui.doubleSpinBox_undefine_max.setMaximum(self.state.interpretation.table['depth'].max())
         self.ui.label_int_undefine.setText('Интервалы неопр. цемента:')
@@ -1258,20 +1264,14 @@ class Controller:
 
     def capture_cement_options(self):
         """Snapshot current scale, levels and edited curve without rendering."""
-        min_cement = self.ui.doubleSpinBox_min_cement.value()
-        max_cement = self.ui.doubleSpinBox_max_cement.value()
-        defect1 = self.ui.doubleSpinBox_defect1.value()
-        defect2 = self.ui.doubleSpinBox_defect2.value()
-        self.state.interpretation.options = {}
-        self.state.interpretation.options['doubleSpinBox_int_min'] = self.ui.doubleSpinBox_int_min.value()
-        self.state.interpretation.options['doubleSpinBox_int_max'] = self.ui.doubleSpinBox_int_max.value()
-        self.state.interpretation.options['doubleSpinBox_min_cement'] = min_cement
-        self.state.interpretation.options['doubleSpinBox_max_cement'] = max_cement
-        self.state.interpretation.options['doubleSpinBox_defect1'] = defect1
-        self.state.interpretation.options['doubleSpinBox_defect2'] = defect2
-        self.state.interpretation.options['name_signal'] = self.ui.name_cement.text()
-        self.state.interpretation.options['signal'] = self.state.interpretation.table['corr_sig'].tolist()
-        return self.state.interpretation.options
+        result = self.state.interpretation
+        options = {name: getattr(self.ui, name).value() for name in legacy_options.SETTING_FIELDS}
+        options['name_signal'] = self.ui.name_cement.text()
+        options['signal'] = result.table['corr_sig'].tolist()
+        options['cementogram'] = legacy_options.capture_curve(result, self.ui.checkBox_abs_def.isChecked())
+        options['cementogram']['interval_label'] = self.ui.label_int_undefine.text()
+        result.options = options
+        return options
 
     def save_report_options(self, path):
         target = report_options_path(path, self.ui.lineEdit_number_skv.text())
@@ -1555,66 +1555,151 @@ class Controller:
 
 
     def open_options(self):
-        """Загрузка настроек обработки"""
-        checkboxes = self.ui.new_device.findChildren(QCheckBox)
-        for item in checkboxes:
-            item.setCheckState(0)
-        checkboxes = self.ui.old_device.findChildren(QCheckBox)
-        for item in checkboxes:
-            item.setCheckState(0)
-        self.ui.checkBox_corr_mode.setCheckState(0)
+        path, _ = QFileDialog.getOpenFileName(self.window, 'Загрузить настройки',
+                                              filter='Настройки VAC (*.vac)')
+        if not path:
+            return
+        try:
+            options = legacy_options.load_trusted(path)
+            settings = legacy_options.read_settings(options)
+            if 'cementogram' in options:
+                result = legacy_options.restore_curve(options)
+            else:
+                result = self._restore_legacy_curve(options, settings)
+        except (OSError, EOFError, pickle.PickleError, ValueError, TypeError, KeyError,
+                IndexError, AttributeError, RuntimeError, OverflowError) as exc:
+            self.ui.label_info.setStyleSheet('color:red')
+            self.ui.label_info.setText('Не удалось загрузить настройки. ' + str(exc))
+            return
+        self._show_loaded_options(result, options, settings)
 
-        file_name = QFileDialog.getOpenFileName(filter='*.vac')
-        load_options = legacy_options.load_trusted(file_name[0])
+    def _restore_legacy_curve(self, options, settings):
+        name = options['name_signal']
+        number_text, _, label = name.strip().partition(' ')
+        if not number_text.isdecimal() or not label:
+            raise ValueError('В старом файле настроек нет имени исходного измерения.')
+        saved_number = int(number_text)
+        number = saved_number
+        raw_labels = {}
+        for equipment, group, limit in (('new', self.ui.new_device, 9), ('old', self.ui.old_device, 13)):
+            raw_labels[equipment] = {
+                int(item.text()[:2]): item.text() for item in group.findChildren(QCheckBox)
+                if item.isEnabled() and int(item.text()[:2]) < limit
+            }
 
-        self.ui.doubleSpinBox_int_min.setValue(load_options['doubleSpinBox_int_min'])
-        self.ui.doubleSpinBox_int_max.setValue(load_options['doubleSpinBox_int_max'])
-
-        if load_options['name_signal'][3:8] == 'Old: ':
-            sum_sig = load_options['name_signal'][8:-1].split(' ')
-            for i, item in enumerate(sum_sig):
-                sum_sig[i] = int(item)
-            checkboxes = self.ui.old_device.findChildren(QCheckBox)
-            for item in checkboxes:
-                if int(item.text()[0:2]) in sum_sig:
-                    item.setCheckState(2)
-            self.sum1_old()
-            self.ui.checkBox_sum1_old.setCheckState(2)
-            for item in checkboxes:
-                if int(item.text()[0:2]) in sum_sig:
-                    item.setCheckState(0)
-        elif load_options['name_signal'][3:8] == 'New: ':
-            sum_sig = load_options['name_signal'][8:-1].split(' ')
-            for i, item in enumerate(sum_sig):
-                sum_sig[i] = int(item)
-            checkboxes = self.ui.new_device.findChildren(QCheckBox)
-            for item in checkboxes:
-                if int(item.text()[0:2]) in sum_sig:
-                    item.setCheckState(2)
-            self.sum1()
-            self.ui.checkBox_sum1.setCheckState(2)
-            for item in checkboxes:
-                if int(item.text()[0:2]) in sum_sig:
-                    item.setCheckState(0)
+        prefix, _, members = label.partition(':')
+        summed = ((prefix == 'New' and 9 <= number <= 11) or
+                  (prefix == 'Old' and 13 <= number <= 15))
+        if summed:
+            equipment = prefix.lower()
+            channels = [int(member) for member in members.split()]
+            if not channels or not set(channels) <= raw_labels[equipment].keys():
+                raise ValueError('Откройте все измерения, входящие в сохранённую сумму «' + name.strip() + '».')
+            source_name = name
         else:
-            checkboxes = self.ui.new_device.findChildren(QCheckBox)
-            for item in checkboxes:
-                item.setCheckState(0)
-                if item.text() == load_options['name_signal']:
-                    item.setCheckState(2)
-            checkboxes = self.ui.old_device.findChildren(QCheckBox)
-            for item in checkboxes:
-                item.setCheckState(0)
-                if item.text() == load_options['name_signal']:
-                    item.setCheckState(2)
-        self.calc()
-        self.calc_int_cement()
-        self.state.interpretation.table['corr_sig'] = load_options['signal']
-        self.ui.doubleSpinBox_min_cement.setValue(load_options['doubleSpinBox_min_cement'])
-        self.ui.doubleSpinBox_max_cement.setValue(load_options['doubleSpinBox_max_cement'])
-        self.ui.doubleSpinBox_defect1.setValue(load_options['doubleSpinBox_defect1'])
-        self.ui.doubleSpinBox_defect2.setValue(load_options['doubleSpinBox_defect2'])
-        self.ui.checkBox_corr_mode.setCheckState(2)
+            filename = label.strip().casefold()
+            sources = []
+            for equipment, labels in raw_labels.items():
+                for slot, text in labels.items():
+                    candidate = text.partition(' ')[2].strip().casefold()
+                    if equipment == 'old':
+                        matches = filename.removesuffix('.twf') == candidate.removesuffix('.twf')
+                        matches |= filename[:7] == candidate[:7] and 7 in (len(filename), len(candidate))
+                    else:
+                        matches = filename[:20] == candidate[:20]
+                    if matches:
+                        sources.append((equipment, slot, text))
+            if len(sources) != 1:
+                raise ValueError('Для старого файла настроек нужно однозначно определить '
+                                 'открытое измерение «' + label + '».')
+            equipment, number, source_name = sources[0]
+            channels = [number]
+
+        # Reconstruct the depth axis on an owned copy, even if other open
+        # measurements cannot be calculated over this interval.
+        original = getattr(self.state, equipment)
+        measurements = copy(original)
+        columns = [str(channel) + '_envelope' if equipment == 'new' else channel for channel in channels]
+        measurements.signals = original.signals.loc[:, ['depth', *columns]].copy()
+        measurements.statistics = original.statistics.copy()
+        start, end = settings['doubleSpinBox_int_min'], settings['doubleSpinBox_int_max']
+        if start >= end:
+            raise ValueError('В старом файле настроек указан пустой интервал глубин.')
+        mean_window = preprocessing.prepare_interval(measurements, start, end)
+        parameters = replace(self.read_parameters(equipment, mean_window), interval_min=start, interval_max=end)
+        calculate = calculate_new if equipment == 'new' else calculate_old
+        calculate(measurements, parameters)
+        if summed:
+            combine = sums.sum_signals if equipment == 'new' else sums.sum_signals_old
+            combine(measurements, parameters, channels, number)
+        maximum = calc_max_int(measurements.signals, measurements.statistics, number, end)
+        table = interpretation.prepare_cement(measurements, number, maximum)
+        curve = np.asarray(options['signal'], dtype=float)
+        if table.empty or curve.shape != (len(table),):
+            raise ValueError('Число точек в настройках отличается от числа глубин исходного измерения.')
+        automatic = table.copy(deep=True)
+        table['corr_sig'] = curve
+        return Interpretation(table=table, automatic_table=automatic,
+                              signal=SignalIdentity(equipment, None if summed else original.revision, source_name),
+                              damping=measurements.statistics.at[number, 'k_damp'],
+                              frequency=interpretation.frequency(equipment, saved_number))
+
+    def _show_loaded_options(self, result, options, settings):
+        ui = self.ui
+        saved = options.get('cementogram', {})
+        self.clear_interpretation()
+        with blocked(self.window):
+            start, end, low, high, first, second = settings.values()
+            int_min, int_max = ui.doubleSpinBox_int_min, ui.doubleSpinBox_int_max
+            if (start, end) != (int_min.value(), int_max.value()):
+                self.state.new.invalidate()
+                self.state.old.invalidate()
+            interval_limit = max(int_max.maximum(), end)
+            int_min.setMaximum(interval_limit)
+            int_max.setMaximum(interval_limit)
+            int_max.setMinimum(0)
+            int_min.setValue(start)
+            int_max.setValue(end)
+            self.check_int_sig()
+
+            ui.doubleSpinBox_min_cement.setValue(low)
+            ui.doubleSpinBox_max_cement.setValue(high)
+            ui.doubleSpinBox_defect1.setMaximum(ui.doubleSpinBox_defect2.maximum())
+            ui.doubleSpinBox_defect2.setMinimum(ui.doubleSpinBox_defect1.minimum())
+            ui.doubleSpinBox_defect1.setValue(first)
+            ui.doubleSpinBox_defect2.setValue(second)
+            ui.doubleSpinBox_defect1.setMaximum(ui.doubleSpinBox_defect2.value())
+            ui.doubleSpinBox_defect2.setMinimum(ui.doubleSpinBox_defect1.value())
+
+            depth = result.table['depth']
+            lower_depth, upper_depth = float(depth.min()), float(depth.max())
+            ui.doubleSpinBox_undefine_min.setRange(0, upper_depth)
+            ui.doubleSpinBox_undefine_max.setRange(0, upper_depth)
+            ui.doubleSpinBox_undefine_min.setValue(lower_depth)
+            ui.doubleSpinBox_undefine_max.setValue(upper_depth)
+            self.check_int_undefine()
+            ui.doubleSpinBox_x1_line.setRange(0, 10000)
+            ui.doubleSpinBox_x2_line.setRange(0, 10000)
+            ui.doubleSpinBox_x1_line.setValue(lower_depth)
+            ui.doubleSpinBox_x2_line.setValue(min(lower_depth + 10, upper_depth))
+            ui.doubleSpinBox_y_line.setValue(second)
+            ui.checkBox_corr_mode.setChecked(True)
+            ui.checkBox_abs_def.setChecked(saved.get('absolute_defects', ui.checkBox_abs_def.isChecked()))
+            ui.label_int_undefine.setText(saved.get('interval_label', 'Интервалы неопр. цемента:'))
+            ui.name_cement.setText(options['name_signal'])
+            for name in ('defect1', 'defect2', 'min_cement', 'max_cement'):
+                getattr(ui, 'doubleSpinBox_' + name).setEnabled(True)
+            ui.pushButton_add_undefine.setEnabled(True)
+
+        result.options = options
+        self.state.interpretation = result
+        self.archive_menu.run_id = None
+        self.draw_cement()
+        ui.graphicsView.enableAutoRange()
+        if low < high:
+            ui.graphicsView.setYRange(low, high, padding=0)
+        ui.label_info.setStyleSheet('color:green')
+        ui.label_info.setText('Настройки загружены. Сигнал «' + options['name_signal'].strip() + '».')
 
 
     def set_int(self, tab):
