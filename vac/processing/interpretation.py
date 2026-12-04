@@ -100,3 +100,13 @@ def frequency(equipment, number):
     if number in ([3, 4, 7, 8] if equipment == 'new' else [3, 4, 7, 8, 11, 12]):
         return '2'
     return ''
+
+
+def matches_channel_name(equipment, saved_label, loaded_label):
+    """Compare file labels from single-file and directory loads."""
+    saved = saved_label.strip().casefold()
+    loaded = loaded_label.strip().casefold()
+    if equipment == 'old':
+        return (saved.removesuffix('.twf') == loaded.removesuffix('.twf') or
+                (saved[:7] == loaded[:7] and 7 in (len(saved), len(loaded))))
+    return saved[:20] == loaded[:20]

@@ -1597,17 +1597,10 @@ class Controller:
                 raise ValueError('Откройте все измерения, входящие в сохранённую сумму «' + name.strip() + '».')
             source_name = name
         else:
-            filename = label.strip().casefold()
             sources = []
             for equipment, labels in raw_labels.items():
                 for slot, text in labels.items():
-                    candidate = text.partition(' ')[2].strip().casefold()
-                    if equipment == 'old':
-                        matches = filename.removesuffix('.twf') == candidate.removesuffix('.twf')
-                        matches |= filename[:7] == candidate[:7] and 7 in (len(filename), len(candidate))
-                    else:
-                        matches = filename[:20] == candidate[:20]
-                    if matches:
+                    if interpretation.matches_channel_name(equipment, label, text.partition(' ')[2]):
                         sources.append((equipment, slot, text))
             if len(sources) != 1:
                 raise ValueError('Для старого файла настроек нужно однозначно определить '
