@@ -33,16 +33,17 @@ class OptionsTests(unittest.TestCase):
         exports.start()
         self.addCleanup(exports.stop)
 
-    def open_twf(self, name):
+    def open_twf(self, name, controller=None):
+        controller = self.controller if controller is None else controller
         path = ROOT / 'пример' / 'старое оборудование' / name
         with patch.object(QtWidgets.QFileDialog, 'getOpenFileName', return_value=(str(path), '')):
-            self.controller.ui.Button_open_sig_old.click()
+            controller.ui.Button_open_sig_old.click()
 
     def open_options(self, controller, path):
         with patch.object(QtWidgets.QFileDialog, 'getOpenFileName', return_value=(str(path), '')):
             controller.ui.pushButton_open_options.click()
 
-    def test_partial_twf_curve_round_trip_without_open_measurements(self):
+    def test_partial_twf_curve_round_trip_with_and_without_open_measurements(self):
         self.open_twf('T_14_41.TWF')
         self.open_twf('T_14_40.TWF')
         ui = self.controller.ui
@@ -81,6 +82,38 @@ class OptionsTests(unittest.TestCase):
         np.testing.assert_array_equal(curve.yData, before.table.corr_sig)
         self.assertTrue(fresh.ui.editButton.isEnabled())
         self.assertTrue(fresh.ui.pushButton_save_cement.isEnabled())
+        fresh.ui.sourceSignalButton.click()
+        self.assertFalse(fresh.source_signal.amplitude.listDataItems())
+        np.testing.assert_array_equal(fresh.source_signal.source.listDataItems()[0].yData,
+                                      before.automatic_table.first_sig)
+        fresh.ui.sourceSignalButton.click()
+
+        # The saved channel was in slot 2. Open it in slot 1 and leave slot 2 selected.
+        self.open_twf('T_14_40.TWF', fresh)
+        self.open_twf('T_14_41.TWF', fresh)
+        fresh.ui.checkBox_signal_old_1.setChecked(False)
+        fresh.ui.checkBox_signal_old_2.setChecked(True)
+        self.open_options(fresh, self.path)
+        signals = fresh.state.old.signals
+        rows = signals.depth.between(before.table.depth.min(), before.table.depth.max())
+        fresh.ui.sourceSignalButton.click()
+        amplitude = fresh.source_signal.amplitude.listDataItems()
+        self.assertEqual(len(amplitude), 2)
+        np.testing.assert_array_equal(amplitude[0].xData, signals.loc[rows, 'depth'])
+        np.testing.assert_array_equal(amplitude[0].yData, signals.loc[rows, 1])
+        pd.testing.assert_frame_equal(fresh.state.interpretation.table, before.table)
+
+    def test_settings_do_not_use_a_different_twf_in_the_same_slot(self):
+        self.open_twf('T_14_40.TWF')
+        self.controller.ui.pushButton_int_cement.click()
+        legacy_options.save(self.path, self.controller.capture_cement_options())
+
+        fresh_window, fresh = create_window()
+        self.addCleanup(fresh_window.close)
+        self.open_twf('T_14_41.TWF', fresh)
+        self.open_options(fresh, self.path)
+        fresh.ui.sourceSignalButton.click()
+        self.assertFalse(fresh.source_signal.amplitude.listDataItems())
 
     def test_old_settings_find_twf_by_name_even_if_channel_number_changed(self):
         self.open_twf('T_14_41.TWF')
@@ -123,3 +156,10 @@ class OptionsTests(unittest.TestCase):
         self.open_options(self.controller, self.path)
         self.assertIn('Настройки загружены', ui.label_info.text())
         np.testing.assert_array_equal(self.controller.state.interpretation.table.corr_sig, options['signal'])
+        ui.sourceSignalButton.click()
+        signals = self.controller.state.old.signals
+        depth = self.controller.state.interpretation.table.depth
+        rows = signals.depth.between(depth.min(), depth.max())
+        amplitude = self.controller.source_signal.amplitude.listDataItems()
+        self.assertEqual(len(amplitude), 2)
+        np.testing.assert_array_equal(amplitude[0].yData, signals.loc[rows, 14])
