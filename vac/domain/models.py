@@ -74,7 +74,7 @@ class QualityIntervals:
 @dataclass(frozen=True)
 class SignalIdentity:
     equipment: Equipment
-    revision: int
+    revision: int | None
     signal: str
 
 
